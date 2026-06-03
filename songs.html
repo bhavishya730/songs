@@ -1,0 +1,1096 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Soundwave Music Player</title>
+<link href="https://fonts.googleapis.com/css2?family=Syne:wght@400;600;700;800&family=DM+Sans:wght@300;400;500&display=swap" rel="stylesheet"/>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+<style>
+*,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
+:root{
+  --bg0:#0a0a0b;--bg1:#111113;--bg2:#18181c;--bg3:#1e1e24;--bg4:#26262e;
+  --text1:#f0f0f5;--text2:#a0a0b0;--text3:#606070;
+  --accent:#1db954;--accent2:#1ed760;--accentdim:rgba(29,185,84,0.15);
+  --red:#e25f5f;--amber:#f0a854;--blue:#5b9cf6;
+  --border:rgba(255,255,255,0.06);--border2:rgba(255,255,255,0.12);
+  --radius:12px;--radius-sm:8px;--radius-xs:6px;
+  --font-display:'Syne',sans-serif;--font-body:'DM Sans',sans-serif;
+  --player-h:80px;--sidebar-w:220px;
+}
+html,body{height:100%;overflow:hidden;background:var(--bg0)}
+body{font-family:var(--font-body);color:var(--text1);font-size:14px;line-height:1.5;-webkit-font-smoothing:antialiased}
+#root{height:100vh;display:flex;flex-direction:column;overflow:hidden}
+::-webkit-scrollbar{width:4px;height:4px}
+::-webkit-scrollbar-track{background:transparent}
+::-webkit-scrollbar-thumb{background:var(--bg4);border-radius:2px}
+button{cursor:pointer;border:none;background:none;color:inherit;font-family:var(--font-body)}
+input,select{font-family:var(--font-body);color:var(--text1);background:none;border:none;outline:none}
+input::placeholder{color:var(--text3)}
+select option{background:var(--bg3);color:var(--text1)}
+@keyframes spin{to{transform:rotate(360deg)}}
+@keyframes spin-slow{to{transform:rotate(360deg)}}
+@keyframes eq1{0%{height:4px}100%{height:14px}}
+@keyframes eq2{0%{height:12px}100%{height:4px}}
+@keyframes eq3{0%{height:6px}100%{height:13px}}
+@keyframes fadeIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script type="text/babel">
+const {useState,useEffect,useRef,useCallback,useMemo,createContext,useContext,useReducer}=React;
+
+/* ─── IndexedDB ─────────────────────────────────────────── */
+const DB_NAME='SoundwaveDB';const DB_VER=3;let db=null;
+async function initDB(){
+  return new Promise((res,rej)=>{
+    const req=indexedDB.open(DB_NAME,DB_VER);
+    req.onupgradeneeded=e=>{
+      const d=e.target.result;
+      if(!d.objectStoreNames.contains('songs'))d.createObjectStore('songs',{keyPath:'id'});
+      if(!d.objectStoreNames.contains('playlists'))d.createObjectStore('playlists',{keyPath:'id'});
+      if(!d.objectStoreNames.contains('settings'))d.createObjectStore('settings',{keyPath:'key'});
+    };
+    req.onsuccess=e=>{db=e.target.result;res(db)};
+    req.onerror=rej;
+  });
+}
+const tx=(store,mode='readonly')=>db.transaction(store,mode).objectStore(store);
+const dbGet=(s,k)=>new Promise((r,j)=>{const q=tx(s).get(k);q.onsuccess=()=>r(q.result);q.onerror=j});
+const dbAll=(s)=>new Promise((r,j)=>{const q=tx(s).getAll();q.onsuccess=()=>r(q.result);q.onerror=j});
+const dbPut=(s,v)=>new Promise((r,j)=>{const q=tx(s,'readwrite').put(v);q.onsuccess=()=>r(q.result);q.onerror=j});
+const dbDel=(s,k)=>new Promise((r,j)=>{const q=tx(s,'readwrite').delete(k);q.onsuccess=()=>r();q.onerror=j});
+const setSetting=(k,v)=>dbPut('settings',{key:k,value:v});
+const getSetting=async(k)=>{const r=await dbGet('settings',k);return r?r.value:null};
+
+/* ─── Helpers ───────────────────────────────────────────── */
+const genId=()=>Date.now().toString(36)+Math.random().toString(36).slice(2);
+const fmtTime=s=>{if(!s||isNaN(s))return'0:00';const m=Math.floor(s/60);return`${m}:${Math.floor(s%60).toString().padStart(2,'0')}`};
+const genColor=str=>{const h=str.split('').reduce((a,c)=>a+c.charCodeAt(0),0);return['#1a6b3c','#1a3d6b','#6b1a5a','#6b3d1a','#1a5a6b','#3d6b1a','#6b1a1a'][h%7]};
+const readBuf=f=>new Promise((r,j)=>{const fr=new FileReader();fr.onload=e=>r(e.target.result);fr.onerror=j;fr.readAsArrayBuffer(f)});
+
+async function extractMeta(file){
+  const meta={title:file.name.replace(/\.[^.]+$/,''),artist:'Unknown Artist',album:'Unknown Album',genre:'',duration:0,size:file.size};
+  try{
+    const url=URL.createObjectURL(file);
+    const audio=new Audio();
+    await new Promise(res=>{
+      audio.src=url;
+      audio.addEventListener('loadedmetadata',()=>{meta.duration=audio.duration;res()},{once:true});
+      audio.addEventListener('error',res,{once:true});
+      setTimeout(res,3000);
+    });
+    URL.revokeObjectURL(url);
+  }catch(e){}
+  return meta;
+}
+
+/* ─── State ─────────────────────────────────────────────── */
+const Ctx=createContext(null);
+const init={
+  songs:[],playlists:[],currentSong:null,queue:[],queueIdx:0,
+  playing:false,progress:0,duration:0,volume:0.8,muted:false,
+  shuffle:false,repeat:'none',view:'home',selPlaylist:null,
+  favorites:new Set(),search:'',sortBy:'dateAdded',filterArtist:'',
+  recentlyPlayed:[],mostPlayed:{},
+  loaded:false,showUpload:false,editSong:null,selected:new Set(),
+  showFull:false,speed:1,analyser:null,audioCtx:null,
+};
+
+function reducer(s,a){
+  switch(a.type){
+    case'INIT':return{...s,...a.data,loaded:true};
+    case'SET_SONGS':return{...s,songs:a.v};
+    case'ADD_SONGS':return{...s,songs:[...a.v,...s.songs]};
+    case'UPD_SONG':return{...s,songs:s.songs.map(x=>x.id===a.v.id?a.v:x)};
+    case'DEL_SONGS':{const ids=new Set(a.v);return{...s,songs:s.songs.filter(x=>!ids.has(x.id)),selected:new Set()}}
+    case'SET_PLS':return{...s,playlists:a.v};
+    case'ADD_PL':return{...s,playlists:[...s.playlists,a.v]};
+    case'UPD_PL':return{...s,playlists:s.playlists.map(x=>x.id===a.v.id?a.v:x)};
+    case'DEL_PL':return{...s,playlists:s.playlists.filter(x=>x.id!==a.v)};
+    case'PLAY_SONG':return{...s,currentSong:a.song,queue:a.queue,queueIdx:a.idx,playing:true,progress:0};
+    case'SET_PLAYING':return{...s,playing:a.v};
+    case'SET_PROGRESS':return{...s,progress:a.v};
+    case'SET_DURATION':return{...s,duration:a.v};
+    case'SET_VOLUME':return{...s,volume:a.v};
+    case'SET_MUTED':return{...s,muted:a.v};
+    case'SET_QUEUE_IDX':return{...s,queueIdx:a.v,currentSong:s.queue[a.v]||s.currentSong,progress:0};
+    case'SET_SHUFFLE':return{...s,shuffle:a.v};
+    case'SET_REPEAT':return{...s,repeat:a.v};
+    case'SET_VIEW':return{...s,view:a.v,selPlaylist:a.pl||null};
+    case'TOGGLE_FAV':{const f=new Set(s.favorites);f.has(a.v)?f.delete(a.v):f.add(a.v);return{...s,favorites:f}}
+    case'SET_FAVS':return{...s,favorites:new Set(a.v)};
+    case'SET_RECENT':return{...s,recentlyPlayed:a.v};
+    case'ADD_RECENT':return{...s,recentlyPlayed:[a.v,...s.recentlyPlayed.filter(x=>x!==a.v)].slice(0,50)};
+    case'SET_MOST':return{...s,mostPlayed:a.v};
+    case'INC_PLAY':{const mp={...s.mostPlayed};mp[a.v]=(mp[a.v]||0)+1;return{...s,mostPlayed:mp}}
+    case'TOGGLE_SEL':{const sel=new Set(s.selected);sel.has(a.v)?sel.delete(a.v):sel.add(a.v);return{...s,selected:sel}}
+    case'CLEAR_SEL':return{...s,selected:new Set()};
+    case'SET_UPLOAD':return{...s,showUpload:a.v};
+    case'SET_EDIT':return{...s,editSong:a.v};
+    case'SET_FULL':return{...s,showFull:a.v};
+    case'SET_SPEED':return{...s,speed:a.v};
+    case'SET_ANALYSER':return{...s,analyser:a.analyser,audioCtx:a.ctx};
+    default:return s;
+  }
+}
+
+/* ─── App Root ──────────────────────────────────────────── */
+function App(){
+  const [state,dispatch]=useReducer(reducer,init);
+  const audioRef=useRef(null);
+  const urlRef=useRef(null);
+  const analyserRef=useRef(null);
+
+  /* Load from DB on mount */
+  useEffect(()=>{
+    (async()=>{
+      try{
+        await initDB();
+        const songs=await dbAll('songs');
+        songs.sort((a,b)=>b.dateAdded-a.dateAdded);
+        const playlists=await dbAll('playlists');
+        const favs=await getSetting('favorites')||[];
+        const recent=await getSetting('recent')||[];
+        const most=await getSetting('most')||{};
+        const vol=await getSetting('volume');
+        const shuf=await getSetting('shuffle');
+        const rep=await getSetting('repeat');
+        dispatch({type:'INIT',data:{
+          songs,playlists,favorites:new Set(favs),
+          recentlyPlayed:recent,mostPlayed:most,
+          volume:vol??0.8,shuffle:shuf??false,repeat:rep??'none',
+        }});
+        const lastId=await getSetting('lastId');
+        const lastPos=await getSetting('lastPos');
+        if(lastId){
+          const s=songs.find(x=>x.id===lastId);
+          if(s){
+            dispatch({type:'PLAY_SONG',song:s,queue:songs,idx:songs.findIndex(x=>x.id===lastId)});
+            dispatch({type:'SET_PLAYING',v:false});
+            if(lastPos){setTimeout(()=>{if(audioRef.current)audioRef.current.currentTime=lastPos},800)}
+          }
+        }
+      }catch(e){console.error(e);dispatch({type:'INIT',data:{}})}
+    })();
+  },[]);
+
+  /* Sync audio element */
+  useEffect(()=>{if(!audioRef.current)return;audioRef.current.volume=state.muted?0:state.volume},[state.volume,state.muted]);
+  useEffect(()=>{if(!audioRef.current)return;audioRef.current.playbackRate=state.speed},[state.speed]);
+  useEffect(()=>{setSetting('volume',state.volume)},[state.volume]);
+  useEffect(()=>{setSetting('shuffle',state.shuffle)},[state.shuffle]);
+  useEffect(()=>{setSetting('repeat',state.repeat)},[state.repeat]);
+
+  /* Load song audio when currentSong changes */
+  useEffect(()=>{
+    if(!state.currentSong||!audioRef.current)return;
+    (async()=>{
+      try{
+        if(urlRef.current)URL.revokeObjectURL(urlRef.current);
+        const blob=new Blob([state.currentSong.audioData],{type:state.currentSong.mime||'audio/mpeg'});
+        urlRef.current=URL.createObjectURL(blob);
+        audioRef.current.src=urlRef.current;
+        if(state.playing)audioRef.current.play().catch(()=>{});
+        setSetting('lastId',state.currentSong.id);
+        setupAnalyser();
+        updateMS(state.currentSong);
+      }catch(e){console.error(e)}
+    })();
+  },[state.currentSong?.id]);
+
+  useEffect(()=>{
+    if(!audioRef.current)return;
+    if(state.playing)audioRef.current.play().catch(()=>{});
+    else audioRef.current.pause();
+  },[state.playing]);
+
+  function setupAnalyser(){
+    try{
+      if(state.audioCtx||!audioRef.current)return;
+      const ctx=new(window.AudioContext||window.webkitAudioContext)();
+      const an=ctx.createAnalyser();an.fftSize=256;
+      ctx.createMediaElementSource(audioRef.current).connect(an);an.connect(ctx.destination);
+      analyserRef.current=an;
+      dispatch({type:'SET_ANALYSER',analyser:an,ctx});
+    }catch(e){}
+  }
+
+  function updateMS(song){
+    if(!('mediaSession' in navigator))return;
+    navigator.mediaSession.metadata=new MediaMetadata({title:song.title,artist:song.artist,album:song.album||''});
+    navigator.mediaSession.setActionHandler('play',()=>dispatch({type:'SET_PLAYING',v:true}));
+    navigator.mediaSession.setActionHandler('pause',()=>dispatch({type:'SET_PLAYING',v:false}));
+    navigator.mediaSession.setActionHandler('nexttrack',()=>actions.next());
+    navigator.mediaSession.setActionHandler('previoustrack',()=>actions.prev());
+  }
+
+  /* Actions */
+  const actions={
+    next(){
+      const q=state.queue;if(!q.length)return;
+      if(state.repeat==='one'){if(audioRef.current){audioRef.current.currentTime=0;audioRef.current.play().catch(()=>{})}return}
+      let ni;
+      if(state.shuffle)ni=Math.floor(Math.random()*q.length);
+      else{ni=state.queueIdx+1;if(ni>=q.length){if(state.repeat==='all')ni=0;else{dispatch({type:'SET_PLAYING',v:false});return}}}
+      const ns=q[ni];
+      dispatch({type:'SET_QUEUE_IDX',v:ni});
+      dispatch({type:'ADD_RECENT',v:ns.id});
+      dispatch({type:'INC_PLAY',v:ns.id});
+      dispatch({type:'SET_PLAYING',v:true});
+      saveMost({...state.mostPlayed,[ns.id]:(state.mostPlayed[ns.id]||0)+1});
+    },
+    prev(){
+      if(audioRef.current&&audioRef.current.currentTime>3){audioRef.current.currentTime=0;return}
+      const q=state.queue;if(!q.length)return;
+      let pi=state.queueIdx-1;if(pi<0)pi=q.length-1;
+      dispatch({type:'SET_QUEUE_IDX',v:pi});
+      dispatch({type:'SET_PLAYING',v:true});
+    },
+    play(song,queue){
+      const q=queue||state.songs;
+      const idx=q.findIndex(s=>s.id===song.id);
+      dispatch({type:'PLAY_SONG',song,queue:q,idx:idx>=0?idx:0});
+      dispatch({type:'ADD_RECENT',v:song.id});
+      dispatch({type:'INC_PLAY',v:song.id});
+      const mp={...state.mostPlayed,[song.id]:(state.mostPlayed[song.id]||0)+1};
+      saveMost(mp);
+      const rec=[song.id,...state.recentlyPlayed.filter(x=>x!==song.id)].slice(0,50);
+      setSetting('recent',rec);
+    },
+    async upload(files){
+      const arr=[];
+      for(const f of files){
+        const meta=await extractMeta(f);
+        const audioData=await readBuf(f);
+        const song={id:genId(),title:meta.title,artist:meta.artist,album:meta.album,genre:meta.genre,duration:meta.duration,size:meta.size,mime:f.type||'audio/mpeg',cover:null,audioData,dateAdded:Date.now()};
+        await dbPut('songs',song);arr.push(song);
+      }
+      dispatch({type:'ADD_SONGS',v:arr});
+      return arr;
+    },
+    async delSongs(ids){
+      for(const id of ids)await dbDel('songs',id);
+      dispatch({type:'DEL_SONGS',v:ids});
+    },
+    async updSong(s){
+      const full=state.songs.find(x=>x.id===s.id);
+      const upd={...full,...s};
+      await dbPut('songs',upd);
+      dispatch({type:'UPD_SONG',v:upd});
+    },
+    async createPl(name){
+      const pl={id:genId(),name,songs:[],dateCreated:Date.now()};
+      await dbPut('playlists',pl);dispatch({type:'ADD_PL',v:pl});return pl;
+    },
+    async updPl(pl){await dbPut('playlists',pl);dispatch({type:'UPD_PL',v:pl})},
+    async delPl(id){await dbDel('playlists',id);dispatch({type:'DEL_PL',v:id})},
+    async addToPl(plId,songIds){
+      const pl=state.playlists.find(p=>p.id===plId);if(!pl)return;
+      const upd={...pl,songs:[...new Set([...pl.songs,...songIds])]};
+      await dbPut('playlists',upd);dispatch({type:'UPD_PL',v:upd});
+    },
+    async toggleFav(id){
+      dispatch({type:'TOGGLE_FAV',v:id});
+      const cur=Array.from(state.favorites);
+      const next=cur.includes(id)?cur.filter(x=>x!==id):[...cur,id];
+      await setSetting('favorites',next);
+    },
+    seek(t){if(audioRef.current){audioRef.current.currentTime=t;dispatch({type:'SET_PROGRESS',v:t})}},
+  };
+
+  function saveMost(mp){setSetting('most',mp)}
+
+  /* Audio event listeners */
+  useEffect(()=>{
+    const audio=audioRef.current;if(!audio)return;
+    const onEnded=()=>actions.next();
+    const onTime=()=>{
+      dispatch({type:'SET_PROGRESS',v:audio.currentTime});
+      if(Math.round(audio.currentTime)%10===0)setSetting('lastPos',audio.currentTime);
+    };
+    const onMeta=()=>dispatch({type:'SET_DURATION',v:audio.duration});
+    audio.addEventListener('ended',onEnded);
+    audio.addEventListener('timeupdate',onTime);
+    audio.addEventListener('loadedmetadata',onMeta);
+    return()=>{audio.removeEventListener('ended',onEnded);audio.removeEventListener('timeupdate',onTime);audio.removeEventListener('loadedmetadata',onMeta)};
+  });
+
+  if(!state.loaded){
+    return(
+      <div style={{display:'flex',alignItems:'center',justifyContent:'center',height:'100vh',flexDirection:'column',gap:'20px',background:'var(--bg0)'}}>
+        <div style={{width:'52px',height:'52px',border:'3px solid var(--bg4)',borderTopColor:'var(--accent)',borderRadius:'50%',animation:'spin 0.8s linear infinite'}}/>
+        <div style={{fontFamily:'var(--font-display)',fontSize:'22px',fontWeight:800,color:'var(--accent)',letterSpacing:'3px'}}>SOUNDWAVE</div>
+        <div style={{color:'var(--text3)',fontSize:'12px'}}>Loading your library...</div>
+      </div>
+    );
+  }
+
+  return(
+    <Ctx.Provider value={{state,dispatch,actions,audioRef,analyserRef}}>
+      <audio ref={audioRef} preload="metadata"/>
+      <div style={{display:'flex',height:'100vh',overflow:'hidden',flexDirection:'column'}}>
+        <div style={{display:'flex',flex:1,overflow:'hidden'}}>
+          <Sidebar/>
+          <Main/>
+        </div>
+        {state.currentSong&&<Player/>}
+      </div>
+      {state.showFull&&<FullPlayer/>}
+      {state.showUpload&&<UploadModal/>}
+      {state.editSong&&<EditModal/>}
+    </Ctx.Provider>
+  );
+}
+
+/* ─── Sidebar ───────────────────────────────────────────── */
+function Sidebar(){
+  const {state,dispatch,actions}=useContext(Ctx);
+  const [newName,setNewName]=useState('');
+  const [showNew,setShowNew]=useState(false);
+  const nav=[{v:'home',icon:'⌂',label:'Home'},{v:'library',icon:'♪',label:'Library'},{v:'favorites',icon:'♥',label:'Favorites'},{v:'recent',icon:'◷',label:'Recently Played'},{v:'analytics',icon:'◉',label:'Analytics'}];
+  async function makePl(){if(!newName.trim())return;await actions.createPl(newName.trim());setNewName('');setShowNew(false)}
+  return(
+    <div style={{width:'var(--sidebar-w)',background:'var(--bg1)',display:'flex',flexDirection:'column',borderRight:'1px solid var(--border)',flexShrink:0,overflow:'hidden'}}>
+      <div style={{padding:'18px 16px 14px',borderBottom:'1px solid var(--border)'}}>
+        <div style={{fontFamily:'var(--font-display)',fontSize:'22px',fontWeight:800,color:'var(--accent)',letterSpacing:'2px'}}>SOUNDWAVE</div>
+        <div style={{fontSize:'10px',color:'var(--text3)',marginTop:'2px',letterSpacing:'1px'}}>YOUR MUSIC. FOREVER.</div>
+      </div>
+      <nav style={{padding:'8px 0',borderBottom:'1px solid var(--border)'}}>
+        {nav.map(({v,icon,label})=>(
+          <button key={v} onClick={()=>dispatch({type:'SET_VIEW',v})}
+            style={{display:'flex',alignItems:'center',gap:'10px',width:'100%',padding:'9px 16px',fontSize:'13px',fontWeight:state.view===v?600:400,color:state.view===v?'var(--accent)':'var(--text2)',background:state.view===v?'var(--accentdim)':'transparent',borderLeft:`3px solid ${state.view===v?'var(--accent)':'transparent'}`,transition:'all 0.15s',textAlign:'left'}}>
+            <span style={{fontSize:'16px',width:'18px',textAlign:'center'}}>{icon}</span>{label}
+          </button>
+        ))}
+      </nav>
+      <div style={{flex:1,display:'flex',flexDirection:'column',overflow:'hidden',padding:'12px 0 0'}}>
+        <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',padding:'0 16px 8px'}}>
+          <span style={{fontSize:'10px',fontWeight:700,color:'var(--text3)',textTransform:'uppercase',letterSpacing:'1.5px'}}>Playlists</span>
+          <button onClick={()=>setShowNew(v=>!v)} style={{width:'20px',height:'20px',borderRadius:'50%',background:showNew?'var(--accent)':'var(--bg4)',color:showNew?'#000':'var(--text2)',fontSize:'16px',display:'flex',alignItems:'center',justifyContent:'center',lineHeight:1}}>+</button>
+        </div>
+        {showNew&&(
+          <div style={{padding:'0 10px 10px',display:'flex',gap:'6px'}}>
+            <input value={newName} onChange={e=>setNewName(e.target.value)} onKeyDown={e=>e.key==='Enter'&&makePl()} placeholder="Name..." autoFocus style={{flex:1,background:'var(--bg3)',border:'1px solid var(--border2)',borderRadius:'var(--radius-xs)',padding:'6px 8px',fontSize:'12px',color:'var(--text1)'}}/>
+            <button onClick={makePl} style={{background:'var(--accent)',color:'#000',borderRadius:'var(--radius-xs)',padding:'0 10px',fontSize:'12px',fontWeight:700}}>✓</button>
+          </div>
+        )}
+        <div style={{overflow:'auto',flex:1,paddingBottom:'12px'}}>
+          {state.playlists.map(pl=>(
+            <button key={pl.id} onClick={()=>dispatch({type:'SET_VIEW',v:'playlist',pl})}
+              style={{display:'flex',alignItems:'center',gap:'8px',width:'100%',padding:'7px 16px',fontSize:'12px',color:state.selPlaylist?.id===pl.id?'var(--text1)':'var(--text2)',background:state.selPlaylist?.id===pl.id?'rgba(255,255,255,0.06)':'transparent',textAlign:'left',transition:'background 0.1s'}}
+              onMouseEnter={e=>e.currentTarget.style.background='rgba(255,255,255,0.04)'}
+              onMouseLeave={e=>e.currentTarget.style.background=state.selPlaylist?.id===pl.id?'rgba(255,255,255,0.06)':'transparent'}>
+              <div style={{width:'30px',height:'30px',borderRadius:'var(--radius-xs)',background:genColor(pl.name),flexShrink:0,display:'flex',alignItems:'center',justifyContent:'center',fontSize:'13px',fontWeight:700,color:'rgba(255,255,255,0.9)',fontFamily:'var(--font-display)'}}>{pl.name[0]?.toUpperCase()}</div>
+              <div style={{flex:1,minWidth:0}}>
+                <div style={{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{pl.name}</div>
+                <div style={{fontSize:'10px',color:'var(--text3)'}}>{pl.songs.length} songs</div>
+              </div>
+            </button>
+          ))}
+          {state.playlists.length===0&&<div style={{padding:'8px 16px',fontSize:'11px',color:'var(--text3)'}}>No playlists yet</div>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ─── Main Content ──────────────────────────────────────── */
+function Main(){
+  const {state}=useContext(Ctx);
+  const v=state.view;
+  return(
+    <div style={{flex:1,overflow:'hidden',display:'flex',flexDirection:'column',background:'var(--bg0)'}}>
+      {v==='home'&&<HomeView/>}
+      {v==='library'&&<LibraryView/>}
+      {v==='favorites'&&<FavsView/>}
+      {v==='recent'&&<RecentView/>}
+      {v==='analytics'&&<AnalyticsView/>}
+      {v==='playlist'&&<PlaylistView/>}
+    </div>
+  );
+}
+
+/* ─── Cover Art ─────────────────────────────────────────── */
+function Cover({song,size=40,radius='4px'}){
+  const sz=typeof size==='number'?`${size}px`:size;
+  const letter=(song?.title||'?')[0].toUpperCase();
+  if(song?.cover)return<img src={song.cover} alt="" style={{width:sz,height:sz,borderRadius:radius,objectFit:'cover',flexShrink:0}}/>;
+  return(
+    <div style={{width:sz,height:sz,borderRadius:radius,background:genColor(song?.title||'?'),display:'flex',alignItems:'center',justifyContent:'center',fontFamily:'var(--font-display)',fontSize:`calc(${sz} * 0.4)`,fontWeight:700,color:'rgba(255,255,255,0.92)',flexShrink:0}}>
+      {letter}
+    </div>
+  );
+}
+
+/* ─── Equalizer bars ────────────────────────────────────── */
+function EqBars(){
+  return(
+    <div style={{display:'flex',alignItems:'flex-end',gap:'1.5px',height:'14px',width:'14px'}}>
+      {[1,2,3].map(i=>(
+        <div key={i} style={{width:'3px',background:'var(--accent)',borderRadius:'1px',animation:`eq${i} ${0.6+i*0.15}s ease-in-out infinite alternate`,minHeight:'3px'}}/>
+      ))}
+    </div>
+  );
+}
+
+/* ─── Song Row ──────────────────────────────────────────── */
+function SongRow({song,index,queue}){
+  const {state,dispatch,actions}=useContext(Ctx);
+  const isCur=state.currentSong?.id===song.id;
+  const isPlaying=isCur&&state.playing;
+  const isFav=state.favorites.has(song.id);
+  const isSel=state.selected.has(song.id);
+  const [menu,setMenu]=useState(false);
+  const menuRef=useRef(null);
+
+  useEffect(()=>{
+    if(!menu)return;
+    const h=e=>{if(menuRef.current&&!menuRef.current.contains(e.target))setMenu(false)};
+    document.addEventListener('mousedown',h);return()=>document.removeEventListener('mousedown',h);
+  },[menu]);
+
+  return(
+    <div onDoubleClick={()=>actions.play(song,queue)}
+      style={{display:'flex',alignItems:'center',gap:'10px',padding:'5px 8px',borderRadius:'var(--radius-xs)',background:isCur?'var(--accentdim)':isSel?'rgba(255,255,255,0.05)':'transparent',cursor:'default',transition:'background 0.1s',animation:'fadeIn 0.2s ease'}}
+      onMouseEnter={e=>{if(!isCur&&!isSel)e.currentTarget.style.background='rgba(255,255,255,0.04)'}}
+      onMouseLeave={e=>{if(!isCur&&!isSel)e.currentTarget.style.background='transparent'}}>
+      <div onClick={()=>dispatch({type:'TOGGLE_SEL',v:song.id})} style={{width:'22px',textAlign:'center',flexShrink:0,fontSize:'11px',color:'var(--text3)',cursor:'pointer'}}>
+        {isSel?<span style={{color:'var(--accent)'}}>✓</span>:isPlaying?<EqBars/>:index+1}
+      </div>
+      <Cover song={song} size={36}/>
+      <div style={{flex:1,minWidth:0}}>
+        <div style={{fontSize:'13px',fontWeight:isCur?600:400,color:isCur?'var(--accent)':'var(--text1)',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{song.title}</div>
+        <div style={{fontSize:'11px',color:'var(--text3)',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{song.artist}{song.album&&song.album!=='Unknown Album'?' · '+song.album:''}</div>
+      </div>
+      <button onClick={e=>{e.stopPropagation();actions.toggleFav(song.id)}} style={{fontSize:'14px',color:isFav?'#e25f5f':'var(--text3)',padding:'4px',flexShrink:0,opacity:isFav?1:0.5,transition:'all 0.2s'}} title={isFav?'Unlike':'Like'}>
+        {isFav?'♥':'♡'}
+      </button>
+      <div style={{fontSize:'11px',color:'var(--text3)',minWidth:'34px',textAlign:'right',flexShrink:0}}>{fmtTime(song.duration)}</div>
+      <div style={{position:'relative',flexShrink:0}} ref={menuRef}>
+        <button onClick={e=>{e.stopPropagation();setMenu(v=>!v)}} style={{color:'var(--text3)',padding:'4px 6px',opacity:0.7,fontSize:'16px'}} title="More">⋯</button>
+        {menu&&<CtxMenu song={song} queue={queue} onClose={()=>setMenu(false)}/>}
+      </div>
+    </div>
+  );
+}
+
+function CtxMenu({song,queue,onClose}){
+  const {state,dispatch,actions}=useContext(Ctx);
+  const items=[
+    {label:'▶  Play Now',fn:()=>{actions.play(song,queue);onClose()}},
+    {label:'+ Add to Queue',fn:()=>{dispatch({type:'SET_PLAYING',v:true});onClose()}},
+    {label:'✏  Edit Info',fn:()=>{dispatch({type:'SET_EDIT',v:song});onClose()}},
+    ...state.playlists.map(pl=>({label:`♪  Add to "${pl.name}"`,fn:()=>{actions.addToPl(pl.id,[song.id]);onClose()}})),
+    {label:'🗑  Delete',fn:()=>{if(confirm('Delete this song?'))actions.delSongs([song.id]);onClose()},danger:true},
+  ];
+  return(
+    <div style={{position:'absolute',right:0,top:'100%',background:'var(--bg3)',border:'1px solid var(--border2)',borderRadius:'var(--radius-sm)',minWidth:'180px',zIndex:200,boxShadow:'0 12px 32px rgba(0,0,0,0.5)',overflow:'hidden',animation:'fadeIn 0.15s ease'}}>
+      {items.map((item,i)=>(
+        <button key={i} onClick={item.fn} style={{display:'block',width:'100%',padding:'9px 14px',fontSize:'12px',textAlign:'left',color:item.danger?'var(--red)':'var(--text1)',background:'transparent',transition:'background 0.1s'}}
+          onMouseEnter={e=>e.currentTarget.style.background='rgba(255,255,255,0.06)'}
+          onMouseLeave={e=>e.currentTarget.style.background='transparent'}>
+          {item.label}
+        </button>
+      ))}
+    </div>
+  );
+}
+
+/* ─── Song List ─────────────────────────────────────────── */
+function SongList({songs,queue}){
+  return<div>{songs.map((s,i)=><SongRow key={s.id} song={s} index={i} queue={queue||songs}/>)}</div>;
+}
+
+/* ─── Home View ─────────────────────────────────────────── */
+function HomeView(){
+  const {state,dispatch,actions}=useContext(Ctx);
+  const recent=state.recentlyPlayed.slice(0,8).map(id=>state.songs.find(s=>s.id===id)).filter(Boolean);
+  const top=Object.entries(state.mostPlayed).sort((a,b)=>b[1]-a[1]).slice(0,8).map(([id])=>state.songs.find(s=>s.id===id)).filter(Boolean);
+  const favs=state.songs.filter(s=>state.favorites.has(s.id)).slice(0,8);
+  const hr=new Date().getHours();
+  const greet=hr<12?'Good morning':'hr'<17?'Good afternoon':'Good evening';
+
+  return(
+    <div style={{overflow:'auto',flex:1,padding:'28px 24px'}}>
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'28px',flexWrap:'wrap',gap:'12px'}}>
+        <div>
+          <h1 style={{fontFamily:'var(--font-display)',fontSize:'30px',fontWeight:800,color:'var(--text1)',lineHeight:1.2}}>{greet} 👋</h1>
+          <div style={{color:'var(--text3)',fontSize:'13px',marginTop:'4px'}}>{state.songs.length} songs in your library</div>
+        </div>
+        <button onClick={()=>dispatch({type:'SET_UPLOAD',v:true})}
+          style={{background:'var(--accent)',color:'#000',border:'none',borderRadius:'var(--radius-sm)',padding:'11px 22px',fontSize:'13px',fontWeight:700,cursor:'pointer',fontFamily:'var(--font-display)',letterSpacing:'0.5px',transition:'transform 0.1s'}}
+          onMouseDown={e=>e.currentTarget.style.transform='scale(0.96)'} onMouseUp={e=>e.currentTarget.style.transform='scale(1)'}>
+          + UPLOAD MUSIC
+        </button>
+      </div>
+
+      {state.songs.length===0&&<DropZone onUpload={actions.upload}/>}
+
+      {recent.length>0&&<CardSection title="Continue Listening" songs={recent}/>}
+      {top.length>0&&<CardSection title="Most Played" songs={top}/>}
+      {favs.length>0&&<CardSection title="Favorites" songs={favs}/>}
+
+      {state.playlists.length>0&&(
+        <div style={{marginBottom:'32px'}}>
+          <h2 style={{fontFamily:'var(--font-display)',fontSize:'17px',fontWeight:700,marginBottom:'14px',color:'var(--text1)'}}>Your Playlists</h2>
+          <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(140px,1fr))',gap:'12px'}}>
+            {state.playlists.map(pl=>(
+              <div key={pl.id} onClick={()=>dispatch({type:'SET_VIEW',v:'playlist',pl})}
+                style={{background:'var(--bg2)',borderRadius:'var(--radius)',padding:'12px',cursor:'pointer',border:'1px solid var(--border)',transition:'all 0.15s'}}
+                onMouseEnter={e=>{e.currentTarget.style.background='var(--bg3)';e.currentTarget.style.transform='translateY(-2px)'}}
+                onMouseLeave={e=>{e.currentTarget.style.background='var(--bg2)';e.currentTarget.style.transform='none'}}>
+                <div style={{width:'100%',aspectRatio:'1',borderRadius:'var(--radius-sm)',background:genColor(pl.name),display:'flex',alignItems:'center',justifyContent:'center',fontSize:'32px',fontWeight:800,color:'rgba(255,255,255,0.9)',fontFamily:'var(--font-display)',marginBottom:'10px'}}>{pl.name[0]?.toUpperCase()}</div>
+                <div style={{fontSize:'12px',fontWeight:600,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{pl.name}</div>
+                <div style={{fontSize:'11px',color:'var(--text3)'}}>{pl.songs.length} songs</div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {state.songs.length>0&&(
+        <div>
+          <h2 style={{fontFamily:'var(--font-display)',fontSize:'17px',fontWeight:700,marginBottom:'14px',color:'var(--text1)'}}>All Songs</h2>
+          <SongList songs={state.songs.slice(0,30)} queue={state.songs}/>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function CardSection({title,songs}){
+  const {actions}=useContext(Ctx);
+  const {state}=useContext(Ctx);
+  return(
+    <div style={{marginBottom:'32px'}}>
+      <h2 style={{fontFamily:'var(--font-display)',fontSize:'17px',fontWeight:700,marginBottom:'14px',color:'var(--text1)'}}>{title}</h2>
+      <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fill,minmax(140px,1fr))',gap:'12px'}}>
+        {songs.map(s=>{
+          const isCur=state.currentSong?.id===s.id;
+          return(
+            <div key={s.id} onClick={()=>actions.play(s)}
+              style={{background:'var(--bg2)',borderRadius:'var(--radius)',padding:'12px',cursor:'pointer',border:`1px solid ${isCur?'var(--accent)':'var(--border)'}`,transition:'all 0.15s'}}
+              onMouseEnter={e=>{e.currentTarget.style.background='var(--bg3)';e.currentTarget.style.transform='translateY(-2px)'}}
+              onMouseLeave={e=>{e.currentTarget.style.background='var(--bg2)';e.currentTarget.style.transform='none'}}>
+              <Cover song={s} size="100%" radius="var(--radius-sm)"/>
+              <div style={{marginTop:'10px'}}>
+                <div style={{fontSize:'12px',fontWeight:600,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',color:isCur?'var(--accent)':'var(--text1)'}}>{s.title}</div>
+                <div style={{fontSize:'11px',color:'var(--text3)',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{s.artist}</div>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function DropZone({onUpload}){
+  const [drag,setDrag]=useState(false);
+  const ref=useRef(null);
+  return(
+    <div onDragOver={e=>{e.preventDefault();setDrag(true)}} onDragLeave={()=>setDrag(false)}
+      onDrop={e=>{e.preventDefault();setDrag(false);onUpload([...e.dataTransfer.files].filter(f=>f.type.startsWith('audio/')))}}
+      onClick={()=>ref.current?.click()}
+      style={{border:`2px dashed ${drag?'var(--accent)':'var(--border2)'}`,borderRadius:'var(--radius)',padding:'56px 24px',textAlign:'center',cursor:'pointer',background:drag?'var(--accentdim)':'var(--bg2)',marginBottom:'32px',transition:'all 0.2s'}}>
+      <input ref={ref} type="file" multiple accept="audio/*" style={{display:'none'}} onChange={e=>onUpload([...e.target.files])}/>
+      <div style={{fontSize:'56px',marginBottom:'16px'}}>🎵</div>
+      <div style={{fontFamily:'var(--font-display)',fontSize:'22px',fontWeight:700,color:'var(--text1)',marginBottom:'8px'}}>Drop your music here</div>
+      <div style={{fontSize:'13px',color:'var(--text3)',marginBottom:'6px'}}>or click to browse files</div>
+      <div style={{fontSize:'11px',color:'var(--text3)',opacity:0.7}}>MP3 · WAV · FLAC · AAC · M4A · OGG</div>
+    </div>
+  );
+}
+
+/* ─── Library View ──────────────────────────────────────── */
+function LibraryView(){
+  const {state,dispatch,actions}=useContext(Ctx);
+  const [q,setQ]=useState('');const [sort,setSort]=useState('dateAdded');const [art,setArt]=useState('');
+  const inputRef=useRef(null);
+  const artists=useMemo(()=>[...new Set(state.songs.map(s=>s.artist))].sort(),[state.songs]);
+  const filtered=useMemo(()=>{
+    let s=[...state.songs];
+    if(q)s=s.filter(x=>[x.title,x.artist,x.album].join(' ').toLowerCase().includes(q.toLowerCase()));
+    if(art)s=s.filter(x=>x.artist===art);
+    switch(sort){
+      case'title':s.sort((a,b)=>a.title.localeCompare(b.title));break;
+      case'artist':s.sort((a,b)=>a.artist.localeCompare(b.artist));break;
+      case'duration':s.sort((a,b)=>b.duration-a.duration);break;
+      case'plays':s.sort((a,b)=>(state.mostPlayed[b.id]||0)-(state.mostPlayed[a.id]||0));break;
+      default:s.sort((a,b)=>b.dateAdded-a.dateAdded);
+    }
+    return s;
+  },[state.songs,q,art,sort,state.mostPlayed]);
+
+  return(
+    <div style={{display:'flex',flexDirection:'column',height:'100%',overflow:'hidden'}}>
+      <div style={{padding:'20px 24px 12px',flexShrink:0,borderBottom:'1px solid var(--border)'}}>
+        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'14px',flexWrap:'wrap',gap:'10px'}}>
+          <h1 style={{fontFamily:'var(--font-display)',fontSize:'22px',fontWeight:800,color:'var(--text1)'}}>
+            Library <span style={{fontSize:'13px',color:'var(--text3)',fontWeight:400,fontFamily:'var(--font-body)'}}>{state.songs.length} songs</span>
+          </h1>
+          <div style={{display:'flex',gap:'8px',alignItems:'center'}}>
+            {state.selected.size>0&&(
+              <>
+                <button onClick={()=>actions.delSongs([...state.selected])} style={{background:'var(--red)',color:'#fff',border:'none',borderRadius:'var(--radius-xs)',padding:'7px 14px',fontSize:'12px',fontWeight:600,cursor:'pointer'}}>🗑 Delete {state.selected.size}</button>
+                <button onClick={()=>dispatch({type:'CLEAR_SEL'})} style={{background:'var(--bg3)',color:'var(--text2)',border:'1px solid var(--border)',borderRadius:'var(--radius-xs)',padding:'7px 12px',fontSize:'12px',cursor:'pointer'}}>✕</button>
+              </>
+            )}
+            <button onClick={()=>inputRef.current?.click()} style={{background:'var(--accent)',color:'#000',border:'none',borderRadius:'var(--radius-xs)',padding:'8px 16px',fontSize:'12px',fontWeight:700,cursor:'pointer'}}>+ Upload</button>
+            <input ref={inputRef} type="file" multiple accept="audio/*" style={{display:'none'}} onChange={e=>actions.upload([...e.target.files])}/>
+          </div>
+        </div>
+        <div style={{display:'flex',gap:'8px',flexWrap:'wrap'}}>
+          <div style={{flex:'1 1 200px',background:'var(--bg2)',border:'1px solid var(--border)',borderRadius:'var(--radius-sm)',display:'flex',alignItems:'center',padding:'0 10px',gap:'6px'}}>
+            <span style={{color:'var(--text3)',fontSize:'13px'}}>🔍</span>
+            <input value={q} onChange={e=>setQ(e.target.value)} placeholder="Search songs, artists, albums..." style={{flex:1,padding:'8px 0',fontSize:'13px'}}/>
+            {q&&<button onClick={()=>setQ('')} style={{color:'var(--text3)',fontSize:'14px',cursor:'pointer'}}>✕</button>}
+          </div>
+          <select value={art} onChange={e=>setArt(e.target.value)} style={{background:'var(--bg2)',border:'1px solid var(--border)',borderRadius:'var(--radius-sm)',padding:'8px 10px',fontSize:'12px',color:'var(--text1)',cursor:'pointer'}}>
+            <option value="">All Artists</option>
+            {artists.map(a=><option key={a} value={a}>{a}</option>)}
+          </select>
+          <select value={sort} onChange={e=>setSort(e.target.value)} style={{background:'var(--bg2)',border:'1px solid var(--border)',borderRadius:'var(--radius-sm)',padding:'8px 10px',fontSize:'12px',color:'var(--text1)',cursor:'pointer'}}>
+            <option value="dateAdded">Date Added</option>
+            <option value="title">Title A-Z</option>
+            <option value="artist">Artist</option>
+            <option value="duration">Duration</option>
+            <option value="plays">Most Played</option>
+          </select>
+        </div>
+      </div>
+      <div style={{flex:1,overflow:'auto',padding:'12px 24px 24px'}}>
+        {filtered.length===0?(
+          <div style={{textAlign:'center',padding:'60px',color:'var(--text3)'}}>
+            <div style={{fontSize:'40px',marginBottom:'16px'}}>{state.songs.length===0?'🎵':'🔍'}</div>
+            <div style={{fontSize:'16px',fontWeight:500,color:'var(--text2)',marginBottom:'8px'}}>{state.songs.length===0?'No songs yet':'No results found'}</div>
+            <div style={{fontSize:'13px'}}>{state.songs.length===0?'Upload some music to get started':'Try a different search or filter'}</div>
+          </div>
+        ):<SongList songs={filtered} queue={filtered}/>}
+      </div>
+    </div>
+  );
+}
+
+/* ─── Favorites View ────────────────────────────────────── */
+function FavsView(){
+  const {state}=useContext(Ctx);
+  const favs=state.songs.filter(s=>state.favorites.has(s.id));
+  return(
+    <div style={{overflow:'auto',flex:1,padding:'28px 24px'}}>
+      <h1 style={{fontFamily:'var(--font-display)',fontSize:'22px',fontWeight:800,marginBottom:'20px',color:'var(--text1)'}}>♥ Favorites <span style={{fontSize:'13px',color:'var(--text3)',fontWeight:400,fontFamily:'var(--font-body)'}}>{favs.length} songs</span></h1>
+      {favs.length===0?<EmptyState icon="♡" title="No favorites yet" sub="Click the ♡ on any song to like it"/>:<SongList songs={favs} queue={favs}/>}
+    </div>
+  );
+}
+
+/* ─── Recent View ───────────────────────────────────────── */
+function RecentView(){
+  const {state}=useContext(Ctx);
+  const songs=state.recentlyPlayed.map(id=>state.songs.find(s=>s.id===id)).filter(Boolean);
+  return(
+    <div style={{overflow:'auto',flex:1,padding:'28px 24px'}}>
+      <h1 style={{fontFamily:'var(--font-display)',fontSize:'22px',fontWeight:800,marginBottom:'20px',color:'var(--text1)'}}>◷ Recently Played</h1>
+      {songs.length===0?<EmptyState icon="◷" title="Nothing played yet" sub="Start playing music to see your history"/>:<SongList songs={songs} queue={songs}/>}
+    </div>
+  );
+}
+
+/* ─── Analytics View ────────────────────────────────────── */
+function AnalyticsView(){
+  const {state}=useContext(Ctx);
+  const total=state.songs.length;
+  const totalDur=state.songs.reduce((a,s)=>a+(s.duration||0),0);
+  const totalSize=state.songs.reduce((a,s)=>a+(s.size||0),0);
+  const artMap={};state.songs.forEach(s=>{artMap[s.artist]=(artMap[s.artist]||0)+1});
+  const topArt=Object.entries(artMap).sort((a,b)=>b[1]-a[1]).slice(0,8);
+  const topPlayed=Object.entries(state.mostPlayed).sort((a,b)=>b[1]-a[1]).slice(0,10).map(([id,ct])=>({s:state.songs.find(x=>x.id===id),ct})).filter(x=>x.s);
+  const maxCt=topPlayed[0]?.ct||1;
+  const stats=[
+    {label:'Songs',val:total,icon:'♪'},
+    {label:'Artists',val:Object.keys(artMap).length,icon:'♫'},
+    {label:'Playlists',val:state.playlists.length,icon:'☰'},
+    {label:'Favorites',val:state.favorites.size,icon:'♥'},
+    {label:'Total Duration',val:fmtTime(totalDur),icon:'◷'},
+    {label:'Library Size',val:`${(totalSize/1024/1024).toFixed(0)} MB`,icon:'◈'},
+  ];
+  return(
+    <div style={{overflow:'auto',flex:1,padding:'28px 24px'}}>
+      <h1 style={{fontFamily:'var(--font-display)',fontSize:'22px',fontWeight:800,marginBottom:'24px',color:'var(--text1)'}}>◉ Analytics</h1>
+      <div style={{display:'grid',gridTemplateColumns:'repeat(auto-fit,minmax(130px,1fr))',gap:'12px',marginBottom:'32px'}}>
+        {stats.map(({label,val,icon})=>(
+          <div key={label} style={{background:'var(--bg2)',borderRadius:'var(--radius)',padding:'16px',border:'1px solid var(--border)'}}>
+            <div style={{fontSize:'18px',marginBottom:'8px',color:'var(--accent)'}}>{icon}</div>
+            <div style={{fontSize:'22px',fontWeight:700,fontFamily:'var(--font-display)',color:'var(--text1)',marginBottom:'4px'}}>{val}</div>
+            <div style={{fontSize:'11px',color:'var(--text3)',textTransform:'uppercase',letterSpacing:'1px'}}>{label}</div>
+          </div>
+        ))}
+      </div>
+      {topPlayed.length>0&&(
+        <div style={{marginBottom:'32px'}}>
+          <h2 style={{fontFamily:'var(--font-display)',fontSize:'16px',fontWeight:700,marginBottom:'16px'}}>Most Played</h2>
+          {topPlayed.map(({s,ct},i)=>(
+            <div key={s.id} style={{display:'flex',alignItems:'center',gap:'12px',marginBottom:'12px'}}>
+              <span style={{width:'18px',fontSize:'11px',color:'var(--text3)',textAlign:'center',flexShrink:0}}>{i+1}</span>
+              <Cover song={s} size={34}/>
+              <div style={{flex:1,minWidth:0}}>
+                <div style={{fontSize:'12px',fontWeight:500,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',marginBottom:'4px'}}>{s.title}</div>
+                <div style={{height:'3px',background:'var(--bg4)',borderRadius:'2px'}}>
+                  <div style={{height:'100%',width:`${(ct/maxCt)*100}%`,background:'var(--accent)',borderRadius:'2px',transition:'width 0.6s ease'}}/>
+                </div>
+              </div>
+              <span style={{fontSize:'11px',color:'var(--text3)',minWidth:'32px',textAlign:'right',flexShrink:0}}>{ct}×</span>
+            </div>
+          ))}
+        </div>
+      )}
+      {topArt.length>0&&(
+        <div>
+          <h2 style={{fontFamily:'var(--font-display)',fontSize:'16px',fontWeight:700,marginBottom:'16px'}}>Top Artists</h2>
+          {topArt.map(([artist,count])=>(
+            <div key={artist} style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'9px 0',borderBottom:'1px solid var(--border)'}}>
+              <span style={{fontSize:'13px'}}>{artist}</span>
+              <span style={{fontSize:'11px',color:'var(--text3)',background:'var(--bg3)',padding:'2px 8px',borderRadius:'20px'}}>{count} songs</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ─── Playlist View ─────────────────────────────────────── */
+function PlaylistView(){
+  const {state,dispatch,actions}=useContext(Ctx);
+  const pl=state.selPlaylist?state.playlists.find(p=>p.id===state.selPlaylist.id):null;
+  if(!pl)return null;
+  const songs=pl.songs.map(id=>state.songs.find(s=>s.id===id)).filter(Boolean);
+  return(
+    <div style={{overflow:'auto',flex:1,padding:'28px 24px'}}>
+      <div style={{display:'flex',gap:'20px',alignItems:'flex-end',marginBottom:'24px',flexWrap:'wrap'}}>
+        <div style={{width:'110px',height:'110px',borderRadius:'var(--radius)',background:genColor(pl.name),display:'flex',alignItems:'center',justifyContent:'center',fontSize:'44px',fontWeight:800,color:'rgba(255,255,255,0.9)',fontFamily:'var(--font-display)',flexShrink:0}}>{pl.name[0]?.toUpperCase()}</div>
+        <div>
+          <div style={{fontSize:'11px',color:'var(--text3)',letterSpacing:'2px',textTransform:'uppercase',marginBottom:'4px'}}>Playlist</div>
+          <h1 style={{fontFamily:'var(--font-display)',fontSize:'28px',fontWeight:800,marginBottom:'8px'}}>{pl.name}</h1>
+          <div style={{fontSize:'12px',color:'var(--text3)',marginBottom:'14px'}}>{songs.length} songs · Created {new Date(pl.dateCreated).toLocaleDateString()}</div>
+          <div style={{display:'flex',gap:'10px'}}>
+            {songs.length>0&&<button onClick={()=>actions.play(songs[0],songs)} style={{background:'var(--accent)',color:'#000',border:'none',borderRadius:'var(--radius-sm)',padding:'9px 22px',fontSize:'13px',fontWeight:700,cursor:'pointer'}}>▶ Play All</button>}
+            <button onClick={()=>{if(confirm(`Delete "${pl.name}"?`)){actions.delPl(pl.id);dispatch({type:'SET_VIEW',v:'home'})}}} style={{background:'transparent',color:'var(--red)',border:'1px solid var(--red)',borderRadius:'var(--radius-sm)',padding:'9px 16px',fontSize:'12px',cursor:'pointer'}}>Delete</button>
+          </div>
+        </div>
+      </div>
+      {songs.length===0?<EmptyState icon="♪" title="Empty playlist" sub="Add songs from your library using the ⋯ menu"/>:(
+        songs.map((s,i)=>(
+          <div key={s.id} style={{display:'flex',alignItems:'center',gap:'4px'}}>
+            <div style={{flex:1}}><SongRow song={s} index={i} queue={songs}/></div>
+            <button onClick={async()=>{const upd={...pl,songs:pl.songs.filter(id=>id!==s.id)};await actions.updPl(upd)}} style={{color:'var(--text3)',fontSize:'12px',padding:'4px 8px',opacity:0.6,flexShrink:0}} title="Remove from playlist">✕</button>
+          </div>
+        ))
+      )}
+    </div>
+  );
+}
+
+/* ─── Empty State ───────────────────────────────────────── */
+function EmptyState({icon,title,sub}){
+  return(
+    <div style={{textAlign:'center',padding:'64px 24px',color:'var(--text3)'}}>
+      <div style={{fontSize:'48px',marginBottom:'16px',opacity:0.5}}>{icon}</div>
+      <div style={{fontSize:'16px',fontWeight:500,color:'var(--text2)',marginBottom:'8px'}}>{title}</div>
+      <div style={{fontSize:'13px'}}>{sub}</div>
+    </div>
+  );
+}
+
+/* ─── Player Bar ────────────────────────────────────────── */
+function Player(){
+  const {state,dispatch,actions,audioRef,analyserRef}=useContext(Ctx);
+  const song=state.currentSong;
+  const isFav=song&&state.favorites.has(song.id);
+  const pct=state.duration?(state.progress/state.duration)*100:0;
+  const seekRef=useRef(null);
+  const [hovSeek,setHovSeek]=useState(false);
+
+  function seek(e){
+    if(!state.duration||!seekRef.current)return;
+    const r=seekRef.current.getBoundingClientRect();
+    actions.seek(((e.clientX-r.left)/r.width)*state.duration);
+  }
+
+  return(
+    <div style={{background:'var(--bg1)',borderTop:'1px solid var(--border)',height:'var(--player-h)',display:'flex',alignItems:'center',padding:'0 16px',gap:'8px',flexShrink:0,zIndex:50}}>
+      {/* Left: song info */}
+      <div onClick={()=>dispatch({type:'SET_FULL',v:true})} style={{display:'flex',alignItems:'center',gap:'10px',flex:'0 0 220px',minWidth:0,cursor:'pointer'}}>
+        <Cover song={song} size={46} radius="var(--radius-xs)"/>
+        <div style={{flex:1,minWidth:0}}>
+          <div style={{fontSize:'13px',fontWeight:500,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',color:'var(--text1)'}}>{song?.title}</div>
+          <div style={{fontSize:'11px',color:'var(--text3)',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{song?.artist}</div>
+        </div>
+        <button onClick={e=>{e.stopPropagation();actions.toggleFav(song.id)}} style={{color:isFav?'#e25f5f':'var(--text3)',fontSize:'16px',padding:'4px',flexShrink:0,transition:'all 0.2s',opacity:isFav?1:0.5}}>{isFav?'♥':'♡'}</button>
+      </div>
+
+      {/* Center: controls + seek */}
+      <div style={{flex:1,display:'flex',flexDirection:'column',alignItems:'center',gap:'8px',minWidth:0,maxWidth:'500px',margin:'0 auto'}}>
+        <div style={{display:'flex',alignItems:'center',gap:'18px'}}>
+          <Btn icon="⇄" active={state.shuffle} onClick={()=>dispatch({type:'SET_SHUFFLE',v:!state.shuffle})} title="Shuffle"/>
+          <Btn icon="⏮" onClick={()=>actions.prev()} title="Previous" size="18px"/>
+          <button onClick={()=>dispatch({type:'SET_PLAYING',v:!state.playing})}
+            style={{width:'38px',height:'38px',borderRadius:'50%',background:'var(--text1)',border:'none',display:'flex',alignItems:'center',justifyContent:'center',fontSize:'15px',cursor:'pointer',color:'var(--bg0)',transition:'transform 0.1s'}}
+            onMouseDown={e=>e.currentTarget.style.transform='scale(0.94)'} onMouseUp={e=>e.currentTarget.style.transform='scale(1)'}>
+            {state.playing?'⏸':'▶'}
+          </button>
+          <Btn icon="⏭" onClick={()=>actions.next()} title="Next" size="18px"/>
+          <Btn icon={state.repeat==='one'?'↺':state.repeat==='all'?'↻':'↻'} active={state.repeat!=='none'} onClick={()=>dispatch({type:'SET_REPEAT',v:state.repeat==='none'?'all':state.repeat==='all'?'one':'none'})} title={`Repeat: ${state.repeat}`}/>
+        </div>
+        <div style={{display:'flex',alignItems:'center',gap:'8px',width:'100%'}}>
+          <span style={{fontSize:'10px',color:'var(--text3)',minWidth:'32px',textAlign:'right',fontVariantNumeric:'tabular-nums'}}>{fmtTime(state.progress)}</span>
+          <div ref={seekRef} onClick={seek}
+            onMouseEnter={()=>setHovSeek(true)} onMouseLeave={()=>setHovSeek(false)}
+            style={{flex:1,height:hovSeek?'6px':'4px',background:'var(--bg4)',borderRadius:'3px',cursor:'pointer',transition:'height 0.1s',position:'relative'}}>
+            <div style={{height:'100%',width:`${pct}%`,background:'var(--accent)',borderRadius:'3px'}}/>
+            {hovSeek&&<div style={{position:'absolute',top:'50%',left:`${pct}%`,transform:'translate(-50%,-50%)',width:'12px',height:'12px',borderRadius:'50%',background:'var(--text1)',pointerEvents:'none'}}/>}
+          </div>
+          <span style={{fontSize:'10px',color:'var(--text3)',minWidth:'32px',fontVariantNumeric:'tabular-nums'}}>{fmtTime(state.duration)}</span>
+        </div>
+      </div>
+
+      {/* Right: volume + viz */}
+      <div style={{display:'flex',alignItems:'center',gap:'8px',flex:'0 0 180px',justifyContent:'flex-end'}}>
+        <Viz analyserRef={analyserRef} playing={state.playing}/>
+        <button onClick={()=>dispatch({type:'SET_MUTED',v:!state.muted})} style={{color:'var(--text2)',fontSize:'15px',padding:'4px',cursor:'pointer'}}>
+          {state.muted||state.volume===0?'🔇':state.volume<0.5?'🔉':'🔊'}
+        </button>
+        <input type="range" min="0" max="1" step="0.01" value={state.muted?0:state.volume}
+          onChange={e=>{dispatch({type:'SET_VOLUME',v:+e.target.value});if(+e.target.value>0)dispatch({type:'SET_MUTED',v:false})}}
+          style={{width:'72px',accentColor:'var(--accent)',cursor:'pointer'}}/>
+      </div>
+    </div>
+  );
+}
+
+function Btn({icon,onClick,active,title,size='16px'}){
+  return(
+    <button onClick={onClick} title={title} style={{fontSize:size,padding:'4px',cursor:'pointer',color:active?'var(--accent)':'var(--text2)',opacity:active?1:0.7,transition:'all 0.15s'}}
+      onMouseEnter={e=>e.currentTarget.style.color=active?'var(--accent2)':'var(--text1)'}
+      onMouseLeave={e=>e.currentTarget.style.color=active?'var(--accent)':'var(--text2)'}>
+      {icon}
+    </button>
+  );
+}
+
+function Viz({analyserRef,playing}){
+  const canRef=useRef(null);const rafRef=useRef(null);
+  useEffect(()=>{
+    const an=analyserRef.current;const canvas=canRef.current;
+    if(!an||!canvas)return;
+    const ctx=canvas.getContext('2d');const data=new Uint8Array(an.frequencyBinCount);
+    function draw(){
+      rafRef.current=requestAnimationFrame(draw);
+      an.getByteFrequencyData(data);
+      ctx.clearRect(0,0,canvas.width,canvas.height);
+      const bars=14;const bw=2.5;const gap=1;
+      for(let i=0;i<bars;i++){
+        const v=data[Math.floor(i*data.length/bars/2)]/255;
+        const h=Math.max(2,v*canvas.height);
+        ctx.fillStyle=`rgba(29,185,84,${0.35+v*0.65})`;
+        ctx.fillRect(i*(bw+gap),canvas.height-h,bw,h);
+      }
+    }
+    if(playing)draw();else ctx.clearRect(0,0,canvas.width,canvas.height);
+    return()=>cancelAnimationFrame(rafRef.current);
+  },[analyserRef.current,playing]);
+  return<canvas ref={canRef} width={52} height={26} style={{opacity:playing?1:0.25,transition:'opacity 0.3s'}}/>;
+}
+
+/* ─── Full Screen Player ────────────────────────────────── */
+function FullPlayer(){
+  const {state,dispatch,actions,audioRef}=useContext(Ctx);
+  const song=state.currentSong;
+  const isFav=song&&state.favorites.has(song.id);
+  const pct=state.duration?(state.progress/state.duration)*100:0;
+  const seekRef=useRef(null);
+  const [showQ,setShowQ]=useState(false);
+  const [showSpd,setShowSpd]=useState(false);
+
+  function seek(e){
+    if(!state.duration||!seekRef.current)return;
+    const r=seekRef.current.getBoundingClientRect();
+    actions.seek(((e.clientX-r.left)/r.width)*state.duration);
+  }
+
+  return(
+    <div style={{position:'fixed',inset:0,zIndex:300,display:'flex',flexDirection:'column',background:`linear-gradient(160deg, ${genColor(song?.title||'x')}44 0%, var(--bg0) 40%)`,animation:'fadeIn 0.25s ease'}}>
+      {/* Header */}
+      <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',padding:'16px 24px',flexShrink:0}}>
+        <button onClick={()=>dispatch({type:'SET_FULL',v:false})} style={{color:'var(--text2)',fontSize:'24px',padding:'8px',cursor:'pointer',lineHeight:1}}>⌄</button>
+        <div style={{fontFamily:'var(--font-display)',fontSize:'12px',fontWeight:700,color:'var(--text3)',letterSpacing:'2px',textTransform:'uppercase'}}>Now Playing</div>
+        <button onClick={()=>setShowQ(v=>!v)} style={{color:showQ?'var(--accent)':'var(--text2)',fontSize:'18px',padding:'8px',cursor:'pointer'}}>☰</button>
+      </div>
+      <div style={{flex:1,display:'flex',overflow:'hidden'}}>
+        {/* Main */}
+        <div style={{flex:1,display:'flex',flexDirection:'column',alignItems:'center',justifyContent:'center',padding:'0 32px 24px',gap:'20px'}}>
+          <div style={{width:'min(260px,55vw)',height:'min(260px,55vw)',borderRadius:'var(--radius)',boxShadow:'0 32px 80px rgba(0,0,0,0.6)',overflow:'hidden',animation:state.playing?'spin-slow 25s linear infinite':'none',flexShrink:0}}>
+            <Cover song={song} size="100%" radius="0"/>
+          </div>
+          <div style={{textAlign:'center',width:'100%',maxWidth:'340px'}}>
+            <div style={{fontSize:'24px',fontWeight:700,fontFamily:'var(--font-display)',marginBottom:'4px',color:'var(--text1)'}}>{song?.title}</div>
+            <div style={{fontSize:'14px',color:'var(--text3)'}}>{song?.artist}{song?.album&&song.album!=='Unknown Album'?' · '+song.album:''}</div>
+          </div>
+          {/* Seek */}
+          <div style={{width:'100%',maxWidth:'380px'}}>
+            <div ref={seekRef} onClick={seek} style={{height:'5px',background:'var(--bg4)',borderRadius:'3px',cursor:'pointer',marginBottom:'6px'}}>
+              <div style={{height:'100%',width:`${pct}%`,background:'var(--accent)',borderRadius:'3px'}}/>
+            </div>
+            <div style={{display:'flex',justifyContent:'space-between',fontSize:'11px',color:'var(--text3)'}}>
+              <span>{fmtTime(state.progress)}</span><span>{fmtTime(state.duration)}</span>
+            </div>
+          </div>
+          {/* Controls */}
+          <div style={{display:'flex',alignItems:'center',gap:'24px'}}>
+            <Btn icon="⇄" active={state.shuffle} onClick={()=>dispatch({type:'SET_SHUFFLE',v:!state.shuffle})} size="18px"/>
+            <Btn icon="⏮" onClick={()=>actions.prev()} size="22px"/>
+            <button onClick={()=>dispatch({type:'SET_PLAYING',v:!state.playing})}
+              style={{width:'60px',height:'60px',borderRadius:'50%',background:'var(--accent)',border:'none',fontSize:'24px',color:'#000',cursor:'pointer',display:'flex',alignItems:'center',justifyContent:'center',transition:'transform 0.1s,box-shadow 0.2s',boxShadow:'0 4px 24px rgba(29,185,84,0.4)'}}
+              onMouseDown={e=>e.currentTarget.style.transform='scale(0.93)'} onMouseUp={e=>e.currentTarget.style.transform='scale(1)'}>
+              {state.playing?'⏸':'▶'}
+            </button>
+            <Btn icon="⏭" onClick={()=>actions.next()} size="22px"/>
+            <Btn icon={state.repeat==='one'?'↺':'↻'} active={state.repeat!=='none'} onClick={()=>dispatch({type:'SET_REPEAT',v:state.repeat==='none'?'all':state.repeat==='all'?'one':'none'})} size="18px"/>
+          </div>
+          {/* Volume & extras */}
+          <div style={{display:'flex',alignItems:'center',gap:'12px',width:'100%',maxWidth:'360px'}}>
+            <button onClick={()=>actions.toggleFav(song.id)} style={{color:isFav?'#e25f5f':'var(--text3)',fontSize:'22px',cursor:'pointer',flexShrink:0}}>{isFav?'♥':'♡'}</button>
+            <div style={{display:'flex',alignItems:'center',gap:'8px',flex:1}}>
+              <span style={{fontSize:'14px',color:'var(--text3)'}}>🔉</span>
+              <input type="range" min="0" max="1" step="0.01" value={state.muted?0:state.volume} onChange={e=>dispatch({type:'SET_VOLUME',v:+e.target.value})} style={{flex:1,accentColor:'var(--accent)'}}/>
+              <span style={{fontSize:'14px',color:'var(--text3)'}}>🔊</span>
+            </div>
+            <button onClick={()=>setShowSpd(v=>!v)} style={{background:'var(--bg3)',color:state.speed!==1?'var(--accent)':'var(--text2)',border:`1px solid ${state.speed!==1?'var(--accent)':'var(--border)'}`,borderRadius:'var(--radius-xs)',padding:'5px 10px',fontSize:'12px',cursor:'pointer',flexShrink:0,fontWeight:state.speed!==1?700:400}}>
+              {state.speed}×
+            </button>
+          </div>
+          {showSpd&&(
+            <div style={{display:'flex',gap:'8px',flexWrap:'wrap',justifyContent:'center'}}>
+              {[0.5,0.75,1,1.25,1.5,2].map(sp=>(
+                <button key={sp} onClick={()=>{dispatch({type:'SET_SPEED',v:sp});if(audioRef.current)audioRef.current.playbackRate=sp;setShowSpd(false)}}
+                  style={{background:state.speed===sp?'var(--accent)':'var(--bg3)',color:state.speed===sp?'#000':'var(--text1)',border:`1px solid ${state.speed===sp?'var(--accent)':'var(--border)'}`,borderRadius:'var(--radius-xs)',padding:'6px 14px',fontSize:'12px',cursor:'pointer',fontWeight:state.speed===sp?700:400}}>
+                  {sp}×
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+        {/* Queue */}
+        {showQ&&(
+          <div style={{width:'240px',background:'rgba(255,255,255,0.03)',borderLeft:'1px solid var(--border)',overflow:'auto',padding:'16px 0'}}>
+            <div style={{padding:'0 16px 12px',fontSize:'11px',fontWeight:700,color:'var(--text3)',textTransform:'uppercase',letterSpacing:'1.5px'}}>Queue ({state.queue.length})</div>
+            {state.queue.map((s,i)=>(
+              <div key={s.id} onClick={()=>{dispatch({type:'SET_QUEUE_IDX',v:i});dispatch({type:'SET_PLAYING',v:true})}}
+                style={{display:'flex',alignItems:'center',gap:'8px',padding:'7px 16px',background:i===state.queueIdx?'var(--accentdim)':'transparent',cursor:'pointer',transition:'background 0.1s'}}
+                onMouseEnter={e=>{if(i!==state.queueIdx)e.currentTarget.style.background='rgba(255,255,255,0.04)'}}
+                onMouseLeave={e=>{if(i!==state.queueIdx)e.currentTarget.style.background='transparent'}}>
+                <Cover song={s} size={30}/>
+                <div style={{flex:1,minWidth:0}}>
+                  <div style={{fontSize:'11px',fontWeight:i===state.queueIdx?600:400,color:i===state.queueIdx?'var(--accent)':'var(--text1)',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{s.title}</div>
+                  <div style={{fontSize:'10px',color:'var(--text3)',overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{s.artist}</div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ─── Upload Modal ──────────────────────────────────────── */
+function UploadModal(){
+  const {dispatch,actions}=useContext(Ctx);
+  const [files,setFiles]=useState([]);const [uploading,setUploading]=useState(false);const [done,setDone]=useState(false);const [drag,setDrag]=useState(false);const ref=useRef(null);
+  const addFiles=f=>{const audio=[...f].filter(x=>x.type.startsWith('audio/')||x.name.match(/\.(mp3|wav|flac|aac|m4a|ogg|opus|wma)$/i));setFiles(p=>[...p,...audio])};
+  async function go(){
+    if(!files.length)return;
+    setUploading(true);
+    await actions.upload(files);
+    setUploading(false);setDone(true);
+    setTimeout(()=>{dispatch({type:'SET_UPLOAD',v:false});setFiles([]);setDone(false)},1000);
+  }
+  return(
+    <div style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.75)',display:'flex',alignItems:'center',justifyContent:'center',zIndex:400,padding:'16px',animation:'fadeIn 0.2s ease'}}>
+      <div style={{background:'var(--bg2)',border:'1px solid var(--border2)',borderRadius:'var(--radius)',width:'100%',maxWidth:'500px',padding:'28px',boxShadow:'0 24px 64px rgba(0,0,0,0.5)'}}>
+        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'22px'}}>
+          <h2 style={{fontFamily:'var(--font-display)',fontSize:'20px',fontWeight:800,color:'var(--text1)'}}>Upload Music</h2>
+          <button onClick={()=>dispatch({type:'SET_UPLOAD',v:false})} style={{color:'var(--text3)',fontSize:'22px',cursor:'pointer',lineHeight:1,padding:'4px'}}>✕</button>
+        </div>
+        <div onDragOver={e=>{e.preventDefault();setDrag(true)}} onDragLeave={()=>setDrag(false)}
+          onDrop={e=>{e.preventDefault();setDrag(false);addFiles(e.dataTransfer.files)}}
+          onClick={()=>ref.current?.click()}
+          style={{border:`2px dashed ${drag?'var(--accent)':'var(--border2)'}`,borderRadius:'var(--radius-sm)',padding:'36px',textAlign:'center',cursor:'pointer',background:drag?'var(--accentdim)':'var(--bg3)',marginBottom:'16px',transition:'all 0.2s'}}>
+          <input ref={ref} type="file" multiple accept="audio/*,.mp3,.wav,.flac,.aac,.m4a,.ogg,.opus,.wma" style={{display:'none'}} onChange={e=>addFiles(e.target.files)}/>
+          <div style={{fontSize:'40px',marginBottom:'12px'}}>🎵</div>
+          <div style={{color:'var(--text1)',fontSize:'15px',fontWeight:500,marginBottom:'6px'}}>Click or drag audio files here</div>
+          <div style={{color:'var(--text3)',fontSize:'11px'}}>MP3 · WAV · FLAC · AAC · M4A · OGG · OPUS</div>
+        </div>
+        {files.length>0&&(
+          <div style={{maxHeight:'180px',overflow:'auto',background:'var(--bg3)',borderRadius:'var(--radius-sm)',padding:'8px',marginBottom:'16px'}}>
+            {files.map((f,i)=>(
+              <div key={i} style={{display:'flex',alignItems:'center',gap:'8px',padding:'5px 8px',fontSize:'12px',color:'var(--text2)'}}>
+                <span style={{fontSize:'14px'}}>🎵</span>
+                <span style={{flex:1,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{f.name}</span>
+                <span style={{color:'var(--text3)',flexShrink:0,fontSize:'11px'}}>{(f.size/1024/1024).toFixed(1)} MB</span>
+                <button onClick={()=>setFiles(p=>p.filter((_,j)=>j!==i))} style={{color:'var(--text3)',cursor:'pointer',flexShrink:0,fontSize:'14px',lineHeight:1}}>✕</button>
+              </div>
+            ))}
+          </div>
+        )}
+        <button onClick={go} disabled={!files.length||uploading}
+          style={{width:'100%',background:done?'#27ae60':files.length?'var(--accent)':'var(--bg4)',color:files.length?'#000':'var(--text3)',border:'none',borderRadius:'var(--radius-sm)',padding:'13px',fontSize:'14px',fontWeight:700,cursor:files.length&&!uploading?'pointer':'default',fontFamily:'var(--font-display)',letterSpacing:'0.5px',transition:'background 0.25s'}}>
+          {done?'✓ Added to Library!':uploading?`Saving ${files.length} song${files.length>1?'s':''}…`:`Upload ${files.length} Song${files.length!==1?'s':''}`}
+        </button>
+        <div style={{fontSize:'11px',color:'var(--text3)',textAlign:'center',marginTop:'10px'}}>Songs are saved permanently — no need to upload again</div>
+      </div>
+    </div>
+  );
+}
+
+/* ─── Edit Song Modal ───────────────────────────────────── */
+function EditModal(){
+  const {state,dispatch,actions}=useContext(Ctx);
+  const song=state.editSong;
+  const [form,setForm]=useState({title:song?.title||'',artist:song?.artist||'',album:song?.album||'',genre:song?.genre||''});
+  const set=(k,v)=>setForm(p=>({...p,[k]:v}));
+  async function save(){await actions.updSong({...song,...form});dispatch({type:'SET_EDIT',v:null})}
+  if(!song)return null;
+  return(
+    <div style={{position:'fixed',inset:0,background:'rgba(0,0,0,0.75)',display:'flex',alignItems:'center',justifyContent:'center',zIndex:400,padding:'16px',animation:'fadeIn 0.2s ease'}}>
+      <div style={{background:'var(--bg2)',border:'1px solid var(--border2)',borderRadius:'var(--radius)',width:'100%',maxWidth:'420px',padding:'28px'}}>
+        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:'22px'}}>
+          <h2 style={{fontFamily:'var(--font-display)',fontSize:'20px',fontWeight:800}}>Edit Song Info</h2>
+          <button onClick={()=>dispatch({type:'SET_EDIT',v:null})} style={{color:'var(--text3)',fontSize:'22px',cursor:'pointer',padding:'4px'}}>✕</button>
+        </div>
+        {[['title','Title ✱'],['artist','Artist ✱'],['album','Album'],['genre','Genre']].map(([k,label])=>(
+          <div key={k} style={{marginBottom:'14px'}}>
+            <label style={{display:'block',fontSize:'10px',color:'var(--text3)',textTransform:'uppercase',letterSpacing:'1.5px',marginBottom:'5px'}}>{label}</label>
+            <input value={form[k]} onChange={e=>set(k,e.target.value)}
+              style={{width:'100%',background:'var(--bg3)',border:'1px solid var(--border)',borderRadius:'var(--radius-xs)',padding:'9px 11px',fontSize:'13px',color:'var(--text1)',transition:'border 0.15s'}}
+              onFocus={e=>e.target.style.borderColor='var(--accent)'} onBlur={e=>e.target.style.borderColor='var(--border)'}/>
+          </div>
+        ))}
+        <div style={{display:'flex',gap:'10px',marginTop:'20px'}}>
+          <button onClick={()=>dispatch({type:'SET_EDIT',v:null})} style={{flex:1,background:'var(--bg3)',color:'var(--text2)',border:'1px solid var(--border)',borderRadius:'var(--radius-sm)',padding:'11px',fontSize:'13px',cursor:'pointer'}}>Cancel</button>
+          <button onClick={save} style={{flex:2,background:'var(--accent)',color:'#000',border:'none',borderRadius:'var(--radius-sm)',padding:'11px',fontSize:'13px',fontWeight:700,cursor:'pointer',fontFamily:'var(--font-display)'}}>Save Changes</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ─── Mount ─────────────────────────────────────────────── */
+ReactDOM.createRoot(document.getElementById('root')).render(<App/>);
+</script>
+</body>
+</html>
